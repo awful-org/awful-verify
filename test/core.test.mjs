@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  LANDING_PAGES,
   extractAssetRefs,
   compare,
   extractPrecachePaths,
@@ -614,4 +615,126 @@ test("a plugin-free instance that differs is a mismatch", () => {
   );
   assert.equal(out.status, "mismatch");
   assert.deepEqual(out.differing.map((d) => d.path), ["/a.js"]);
+});
+
+// --- the page at "/" ---------------------------------------------------------
+
+const SHELL = '<!doctype html><div id="app"></div><script src="/assets/a.js"></script>';
+const page = (name) =>
+  `<!doctype html><div id="app"><h1>${name}</h1></div><script src="/assets/a.js"></script>`;
+
+/** A static host: `served` by path, and `fallback` for everything else. */
+function host(served, fallback) {
+  return async (url) => {
+    const path = new URL(url).pathname;
+    const body = path in served ? served[path] : fallback;
+    if (body === undefined) return { ok: false, status: 404 };
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => (/\.js$/.test(path) ? "text/javascript" : "text/html") },
+      arrayBuffer: async () => new TextEncoder().encode(body).buffer,
+    };
+  };
+}
+
+function build(front) {
+  const served = {
+    "/sw.js": '[{"url":"index.html"},{"url":"/assets/a.js"}]',
+    "/index.html": SHELL,
+    "/assets/a.js": "app",
+  };
+  for (const p of LANDING_PAGES) served[p] = page(p);
+  served["/"] = front === undefined ? served[LANDING_PAGES[3]] : front;
+  return served;
+}
+
+test("the rendered landing pages are hashed, and / is recognised as one of them", async () => {
+  const r = await fingerprint("https://x.example", { fetchImpl: host(build(), SHELL) });
+  assert.deepEqual(
+    r.files.filter((f) => f.source === "document").map((f) => f.path),
+    [...LANDING_PAGES].sort()
+  );
+  assert.equal(r.entry.servedAs, "/prerender/landing-qs-qc.html");
+  assert.ok(!r.files.some((f) => f.path === "/"));
+});
+
+test("which landing page an instance serves at / does not change its digest", async () => {
+  const a = await fingerprint("https://x.example", { fetchImpl: host(build(), SHELL) });
+  const served = build();
+  const b = await fingerprint("https://x.example", {
+    fetchImpl: host(build(served[LANDING_PAGES[0]]), SHELL),
+  });
+  const c = await fingerprint("https://x.example", { fetchImpl: host(build(SHELL), SHELL) });
+  assert.equal(b.entry.servedAs, "/prerender/landing.html");
+  assert.equal(c.entry.servedAs, "/index.html");
+  assert.equal(a.digest, b.digest);
+  assert.equal(a.digest, c.digest);
+});
+
+test("a build from before the landing pages keeps the digest it always had", async () => {
+  const served = {
+    "/sw.js": '[{"url":"index.html"},{"url":"/assets/a.js"}]',
+    "/index.html": SHELL,
+    "/assets/a.js": "app",
+  };
+  // An SPA host answers every unknown path, the four names included, with the shell.
+  const spa = await fingerprint("https://x.example", { fetchImpl: host(served, SHELL) });
+  // A host that 404s them instead.
+  const strict = await fingerprint("https://x.example", {
+    fetchImpl: host({ ...served, "/": SHELL }, undefined),
+  });
+  assert.deepEqual(spa.files.map((f) => f.path), ["/assets/a.js", "/index.html", "/sw.js"]);
+  assert.equal(spa.entry.servedAs, "/index.html");
+  assert.equal(spa.digest, strict.digest);
+  assert.equal(
+    spa.digest,
+    await overallDigest(spa.files.filter((f) => f.source !== "document"))
+  );
+});
+
+test("a front page that is no file of the build is a mismatch, even with a matching digest", async () => {
+  const honest = await fingerprint("https://x.example", { fetchImpl: host(build(), SHELL) });
+  const record = {
+    digest: honest.digest,
+    files: Object.fromEntries(honest.files.map((f) => [f.path, f.hash])),
+    plugins: [],
+  };
+  assert.equal(checkAgainstRecord(honest, record).status, "verified");
+
+  const tampered = await fingerprint("https://x.example", {
+    fetchImpl: host(build(page("x").replace("</div>", '<a href="https://evil.example">Start</a></div>')), SHELL),
+  });
+  assert.equal(tampered.digest, honest.digest);
+  assert.equal(tampered.entry.servedAs, null);
+  const verdict = checkAgainstRecord(tampered, record);
+  assert.equal(verdict.status, "mismatch");
+  assert.deepEqual(verdict.differing.map((d) => d.path), ["/"]);
+});
+
+test("an extra script only the front page loads is pulled into the run", async () => {
+  const served = build();
+  served[LANDING_PAGES[3]] = served["/"] =
+    page("p") + '<script src="/assets/extra.js"></script>';
+  served["/assets/extra.js"] = "more";
+  const r = await fingerprint("https://x.example", { fetchImpl: host(served, SHELL) });
+  assert.ok(r.files.some((f) => f.path === "/assets/extra.js"));
+});
+
+test("a / that cannot be read is reported, not judged", async () => {
+  const served = build();
+  delete served["/"];
+  const r = await fingerprint("https://x.example", { fetchImpl: host(served, undefined) });
+  assert.equal(r.entry.hash, null);
+  const record = { digest: r.digest, files: {}, plugins: [] };
+  assert.equal(checkAgainstRecord(r, record).status, "verified");
+});
+
+test("compare spots one person being sent a different front page", async () => {
+  const a = await fingerprint("https://x.example", { fetchImpl: host(build(), SHELL) });
+  const b = await fingerprint("https://x.example", { fetchImpl: host(build(page("other")), SHELL) });
+  assert.equal(a.digest, b.digest);
+  const diff = compare(a, b);
+  assert.equal(diff.identical, false);
+  assert.deepEqual(diff.differing.map((d) => d.path), ["/"]);
 });

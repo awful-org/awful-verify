@@ -23,6 +23,22 @@ export const LIMITS = {
   concurrency: 6,
 };
 
+/**
+ * The landing page, rendered at build time.
+ *
+ * A build writes one copy per combination of the optional /qs and /qc pages
+ * and the container serves the matching one at "/". Nothing links to these
+ * files and the service worker does not precache them, so neither the
+ * manifest nor the walk can find them: they are asked for by name. A build
+ * from before they existed answers with its app page, which is dropped below.
+ */
+export const LANDING_PAGES = [
+  "/prerender/landing.html",
+  "/prerender/landing-qs.html",
+  "/prerender/landing-qc.html",
+  "/prerender/landing-qs-qc.html",
+];
+
 export function normalizeOrigin(input) {
   const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(input)
     ? input
@@ -289,6 +305,11 @@ export async function fingerprint(rawOrigin, opts = {}) {
   // each fetched script or stylesheet is read for the assets it names, and
   // those are fetched too, until a round turns up nothing new.
   let frontier = paths.map((path) => ({ path, source: "precache" }));
+  for (const path of LANDING_PAGES) {
+    if (queued.has(path)) continue;
+    queued.add(path);
+    frontier.push({ path, source: "document" });
+  }
   while (frontier.length) {
     const round = await pooled(frontier, LIMITS.concurrency, async (item) => {
       const { path } = item;
@@ -306,7 +327,8 @@ export async function fingerprint(rawOrigin, opts = {}) {
           // that found it matched a string that only looked like one. A
           // MANIFEST path that is not there is a real finding, so only the
           // guesses are dropped.
-          if (item.source === "referenced") return null;
+          // So is a landing page asked for by name: older builds have none.
+          if (item.source !== "precache") return null;
           return {
             ...item,
             hash: null,
@@ -329,7 +351,7 @@ export async function fingerprint(rawOrigin, opts = {}) {
         onProgress?.(path);
         return { ...item, hash, bytes: res.bytes.byteLength, text };
       } catch (e) {
-        if (item.source === "referenced") return null;
+        if (item.source !== "precache") return null;
         return { ...item, hash: null, error: String(e?.message ?? e), bytes: 0 };
       }
     });
@@ -358,7 +380,54 @@ export async function fingerprint(rawOrigin, opts = {}) {
     frontier = next;
   }
 
+  // A build with no rendered landing pages answers those names with its app
+  // page, like any unknown path. That is the same bytes as /index.html, which
+  // is already in the list under its own name: counting it again under four
+  // more would change the digest of every build made before the pages existed.
+  // A landing page is never byte-identical to the shell (it is the shell with
+  // the page inside it), so nothing real is dropped.
+  const shell = files.find((f) => f.path === "/index.html" && f.hash);
+  for (let i = files.length - 1; i >= 0; i--) {
+    const f = files[i];
+    if (f.source !== "document") continue;
+    if (!shell || f.hash === shell.hash) files.splice(i, 1);
+  }
+
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+  // What "/" itself answers with. It is the first thing a visitor's browser
+  // runs, and it is in no manifest: the precache names index.html, and the
+  // server decides which file to send for the bare address. So it is fetched
+  // on its own and must be, byte for byte, one of the documents hashed above
+  // - the shell, or one of the rendered landing pages. Which one depends on
+  // the instance's configuration, so it stays out of the digest (two honest
+  // instances of one build may differ here) and is judged by membership.
+  let entry;
+  try {
+    const res = await fetchWithLimits(`${origin}/`, { fetchImpl });
+    if (!res.bytes) {
+      entry = { path: "/", hash: null, error: res.error ?? `HTTP ${res.status}` };
+    } else {
+      const hash = await sha256Hex(res.bytes);
+      const same = files.find(
+        (f) =>
+          f.hash === hash &&
+          (f.path === "/index.html" || f.source === "document")
+      );
+      entry = {
+        path: "/",
+        hash,
+        bytes: res.bytes.byteLength,
+        servedAs: same ? same.path : null,
+        // With no index.html in the list there is nothing to hold "/"
+        // against, and saying it matches nothing would accuse an instance
+        // over a file this run never had.
+        ...(shell ? {} : { unchecked: true }),
+      };
+    }
+  } catch (e) {
+    entry = { path: "/", hash: null, error: String(e?.message ?? e) };
+  }
 
   return {
     tool: "awful-verify/1",
@@ -368,6 +437,7 @@ export async function fingerprint(rawOrigin, opts = {}) {
     claimError,
     skippedForeignUrls: skipped,
     files,
+    entry,
     // Never silently. A capped run has seen less than it looks like it has.
     truncated,
     totalBytes: files.reduce((n, f) => n + (f.bytes ?? 0), 0),
@@ -434,7 +504,25 @@ export function samePluginSet(a = [], b = []) {
  */
 export function checkAgainstRecord(result, record) {
   if (!record) return { status: "no-record" };
-  if (record.digest === result.digest) return { status: "verified", record };
+  // The page at "/" is not in the digest (see fingerprint), so a matching
+  // digest alone would call an instance verified while its front page was
+  // something no build produced. It has to be one of the files the digest
+  // covers. Unreadable is not judged here: the files that are in the digest
+  // decide, and the caller reports what could not be read.
+  const strayEntry =
+    result.entry?.hash && !result.entry.servedAs && !result.entry.unchecked
+      ? result.entry
+      : null;
+  if (record.digest === result.digest) {
+    if (!strayEntry) return { status: "verified", record };
+    return {
+      status: "mismatch",
+      record,
+      differing: [{ path: "/", published: null, served: strayEntry.hash }],
+      configurationDiffers: false,
+      frontPage: true,
+    };
+  }
 
   // The digest decides, and it is compared FIRST. The plugin list lives in
   // the declaration, which the operator writes and which is not part of what
@@ -457,6 +545,9 @@ export function checkAgainstRecord(result, record) {
     const want = published[f.path];
     if (want === undefined) differing.push({ path: f.path, published: null, served: f.hash });
     else if (want !== f.hash) differing.push({ path: f.path, published: want, served: f.hash });
+  }
+  if (strayEntry) {
+    differing.push({ path: "/", published: null, served: strayEntry.hash });
   }
   const servedPaths = new Set(result.files.map((f) => f.path));
   for (const path of Object.keys(published)) {
@@ -499,7 +590,13 @@ export function checkAgainstRecord(result, record) {
  * different people - the one attack a single lookup cannot see.
  */
 export function compare(a, b) {
-  const map = (r) => new Map(r.files.map((f) => [f.path, f.hash]));
+  // "/" rides along: it is not in either digest, and one person being sent a
+  // different front page is exactly what this comparison is for.
+  const map = (r) =>
+    new Map([
+      ...r.files.map((f) => [f.path, f.hash]),
+      ...(r.entry?.hash ? [["/", r.entry.hash]] : []),
+    ]);
   const [ma, mb] = [map(a), map(b)];
   const paths = [...new Set([...ma.keys(), ...mb.keys()])].sort();
   const differing = [];

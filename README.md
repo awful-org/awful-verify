@@ -243,6 +243,27 @@ This decides how much of an instance a run actually covers.
    bad guess and is dropped silently; a path the manifest declared and then
    cannot serve is reported.
 
+4. **The landing pages, by name.** A build renders its landing page ahead of
+   time, once per combination of the optional `/qs` and `/qc` pages, into
+   `/prerender/`. Nothing links to those files and the service worker does not
+   install them, so they are asked for by name and hashed with the rest. A
+   build from before they existed answers with its app page, which is
+   recognised and left out, so its digest is what it always was.
+
+### The page at `/`
+
+The bare address is in no manifest: the server decides which file to send
+for it, and it is the first thing a visitor's browser runs. So it is fetched
+on its own and has to be, byte for byte, one of the documents already hashed:
+`/index.html`, or the landing page the instance's settings call for. The
+report says which.
+
+It is deliberately not part of the digest. Two honest instances of one build
+serve different landing pages when one has `/qs` on and the other does not,
+and they should still match each other and the published record. A front page
+that is none of the built documents is a mismatch whatever the digest says,
+and comparing two runs reports a front page that differs between them.
+
 A reference is resolved against the file that named it, since a chunk names
 its siblings relatively, and any query string is dropped - a cache-buster
 names the same file.

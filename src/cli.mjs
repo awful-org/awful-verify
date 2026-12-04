@@ -246,6 +246,28 @@ function report(result) {
       )}`
     );
   }
+  // The page at "/" is fetched apart from the list (the server picks what to
+  // send for the bare address) and has to be one of the files in it.
+  const entry = result.entry;
+  if (entry?.unchecked) {
+    console.log(
+      `  ${yellow("front page".padEnd(10))} / not checked: the build lists no index.html to hold it against`
+    );
+  } else if (entry?.hash && entry.servedAs) {
+    console.log(
+      `  ${"front page".padEnd(10)} ${dim(`/ is ${entry.servedAs}, byte for byte`)}`
+    );
+  } else if (entry?.hash) {
+    console.log(
+      `  ${red("front page".padEnd(10))} ${red(
+        "/ is not any file of the build"
+      )} ${dim(`(sha256 ${entry.hash.slice(0, 16)}...)`)}`
+    );
+  } else if (entry) {
+    console.log(
+      `  ${yellow("front page".padEnd(10))} / could not be read ${dim(entry.error ?? "")}`
+    );
+  }
   if (result.truncated) {
     console.log(
       `  ${"".padEnd(10)} ${yellow("!")} stopped early (${
@@ -450,6 +472,10 @@ async function main(argv) {
       out.differing.length ||
       out.notBuilt.length ||
       (out.notServedExecutable ?? []).length ||
+      // The rebuild compares the listed files. "/" is not one of them, and a
+      // front page that is none of the built documents is a finding whatever
+      // the rest matched.
+      (result.entry?.hash && !result.entry.servedAs && !result.entry.unchecked) ||
       // Only a comparison that COULD have matched counts against the
       // instance. The rebuild is the stronger check and it has just run.
       published.status === "mismatch";
