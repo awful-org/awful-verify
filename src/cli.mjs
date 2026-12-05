@@ -260,7 +260,9 @@ function report(result) {
   } else if (entry?.hash) {
     console.log(
       `  ${red("front page".padEnd(10))} ${red(
-        "/ is not any file of the build"
+        entry.redirectedTo
+          ? `/ redirects to ${entry.redirectedTo}`
+          : "/ is not any file of the build"
       )} ${dim(`(sha256 ${entry.hash.slice(0, 16)}...)`)}`
     );
   } else if (entry) {

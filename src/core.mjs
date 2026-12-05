@@ -166,6 +166,21 @@ export function looksLikeSpaFallback(contentType = "", body = "") {
   return /^\s*(<!doctype html|<html\b)/i.test(body);
 }
 
+/** Did a request for the instance's "/" end at the instance's "/"? */
+function isFrontPage(origin, finalUrl) {
+  try {
+    const u = new URL(finalUrl);
+    if (u.pathname !== "/") return false;
+    if (u.origin === origin) return true;
+    // Asked over http and sent to https on the same host: the same site,
+    // more safely, and what every instance behind a proxy does.
+    const asked = new URL(origin);
+    return asked.protocol === "http:" && u.protocol === "https:" && u.host === asked.host;
+  } catch {
+    return false;
+  }
+}
+
 export async function sha256Hex(bytes) {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return [...new Uint8Array(digest)]
@@ -214,6 +229,7 @@ async function fetchWithLimits(url, { fetchImpl = fetch, signal } = {}) {
       status: res.status,
       bytes: buf,
       contentType: res.headers?.get?.("content-type") ?? "",
+      url: res.url ?? "",
     };
   } finally {
     clearTimeout(timer);
@@ -407,6 +423,18 @@ export async function fingerprint(rawOrigin, opts = {}) {
     const res = await fetchWithLimits(`${origin}/`, { fetchImpl });
     if (!res.bytes) {
       entry = { path: "/", hash: null, error: res.error ?? `HTTP ${res.status}` };
+    } else if (res.url && !isFrontPage(origin, res.url)) {
+      // Redirected somewhere else. The bytes that came back may well be a
+      // file of the build, but a visitor's browser is now on another address
+      // and loads every script from there, where nothing was checked. So it
+      // counts as a front page that is no file of the build.
+      entry = {
+        path: "/",
+        hash: await sha256Hex(res.bytes),
+        bytes: res.bytes.byteLength,
+        servedAs: null,
+        redirectedTo: res.url,
+      };
     } else {
       const hash = await sha256Hex(res.bytes);
       const same = files.find(

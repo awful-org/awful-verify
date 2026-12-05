@@ -738,3 +738,17 @@ test("compare spots one person being sent a different front page", async () => {
   assert.equal(diff.identical, false);
   assert.deepEqual(diff.differing.map((d) => d.path), ["/"]);
 });
+
+test("a front page that redirects elsewhere is not the build's, whatever bytes come back", async () => {
+  const inner = host(build(SHELL), SHELL);
+  const fetchImpl = async (url) => {
+    const res = await inner(url);
+    const path = new URL(url).pathname;
+    return { ...res, url: path === "/" ? "https://elsewhere.example/" : url };
+  };
+  const r = await fingerprint("https://x.example", { fetchImpl });
+  assert.equal(r.entry.servedAs, null);
+  assert.equal(r.entry.redirectedTo, "https://elsewhere.example/");
+  const record = { digest: r.digest, files: {}, plugins: [] };
+  assert.equal(checkAgainstRecord(r, record).status, "mismatch");
+});
