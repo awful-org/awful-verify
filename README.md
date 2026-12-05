@@ -264,6 +264,21 @@ and they should still match each other and the published record. A front page
 that is none of the built documents is a mismatch whatever the digest says,
 and comparing two runs reports a front page that differs between them.
 
+### The app's other addresses
+
+`/app`, `/r/` (where an invite link lands), `/qs`, `/qc` and `/share-target`
+are not files either: the server answers each with the app's page, and a
+first visit runs whatever comes back. Each is fetched and has to be
+`/index.html` byte for byte, with one allowance. The server rewords the link
+card on some of them (an invite says "you are invited" and names its own
+host), so the title, the canonical link, the description, robots, `og:` and
+`twitter:` values and the structured-data block may differ. None of those
+run, a value holding a quote or an angle bracket is not accepted as one, and
+everything else must match exactly. A page that fails this is a mismatch.
+
+A front door that redirects to another site fails too, whatever bytes that
+site returns: the visitor's browser would load every script from there.
+
 A reference is resolved against the file that named it, since a chunk names
 its siblings relatively, and any query string is dropped - a cache-buster
 names the same file.

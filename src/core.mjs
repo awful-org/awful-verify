@@ -166,11 +166,48 @@ export function looksLikeSpaFallback(contentType = "", body = "") {
   return /^\s*(<!doctype html|<html\b)/i.test(body);
 }
 
+/**
+ * The app's other front doors. Each is the shell, sent by the server for an
+ * address that is no file: where an invite link lands, the quick pages, the
+ * installed app's start. A first visit runs whatever comes back, before any
+ * service worker is there to serve the hashed copy, so each is fetched and
+ * held against /index.html.
+ */
+export const SHELL_PAGES = ["/app", "/r/", "/qs", "/qc", "/share-target"];
+
+/**
+ * A page with the words of its link card taken out.
+ *
+ * The server rewrites the card on some addresses (an invite says "you are
+ * invited", and names its own host), so those pages are not byte-identical
+ * to /index.html and are not meant to be. What may differ is narrow, and
+ * none of it runs: the title, the canonical link, the description, robots,
+ * og: and twitter: values, and the structured-data block. A value holding a
+ * quote or an angle bracket is left as it is, so nothing can close its tag
+ * and start another. Everything else has to match to the byte.
+ */
+export function withoutCard(html) {
+  return html
+    .replace(/<title>[^<]*<\/title>/g, "<title></title>")
+    .replace(
+      /(<link\s+rel="canonical"\s+href=")[^"<>]*("\s*\/?>)/g,
+      "$1$2"
+    )
+    .replace(
+      /(<meta\s+(?:name|property)="(?:description|robots|og:[a-z:_]+|twitter:[a-z:_]+)"\s+content=")[^"<>]*("\s*\/?>)/g,
+      "$1$2"
+    )
+    .replace(
+      /(<script type="application\/ld\+json">)[^<]*(<\/script>)/g,
+      "$1$2"
+    );
+}
+
 /** Did a request for the instance's "/" end at the instance's "/"? */
-function isFrontPage(origin, finalUrl) {
+function isFrontPage(origin, finalUrl, path = "/") {
   try {
     const u = new URL(finalUrl);
-    if (u.pathname !== "/") return false;
+    if (u.pathname !== path) return false;
     if (u.origin === origin) return true;
     // Asked over http and sent to https on the same host: the same site,
     // more safely, and what every instance behind a proxy does.
@@ -320,6 +357,7 @@ export async function fingerprint(rawOrigin, opts = {}) {
   // Breadth-first over the reference graph. The manifest is only the seed:
   // each fetched script or stylesheet is read for the assets it names, and
   // those are fetched too, until a round turns up nothing new.
+  let shellText = null;
   let frontier = paths.map((path) => ({ path, source: "precache" }));
   for (const path of LANDING_PAGES) {
     if (queued.has(path)) continue;
@@ -377,6 +415,7 @@ export async function fingerprint(rawOrigin, opts = {}) {
       if (!f) continue;
       const { text, ...record } = f;
       files.push(record);
+      if (f.path === "/index.html" && text) shellText = text;
       if (!text) continue;
       for (const raw of extractAssetRefs(text, f.path)) {
         const p = sameOriginPath(origin, raw);
@@ -457,6 +496,44 @@ export async function fingerprint(rawOrigin, opts = {}) {
     entry = { path: "/", hash: null, error: String(e?.message ?? e) };
   }
 
+  // The other front doors, the same way: not in the digest, each has to be
+  // the shell, exactly or with only its link card reworded.
+  const pages = await pooled(SHELL_PAGES, LIMITS.concurrency, async (path) => {
+    try {
+      const res = await fetchWithLimits(`${origin}${path}`, { fetchImpl });
+      if (!res.bytes) {
+        return { path, hash: null, error: res.error ?? `HTTP ${res.status}` };
+      }
+      const page = {
+        path,
+        hash: await sha256Hex(res.bytes),
+        bytes: res.bytes.byteLength,
+        servedAs: null,
+      };
+      if (res.url && !isFrontPage(origin, res.url, path)) {
+        // The server may send an address on to another of its own doors (a
+        // switched-off /qs goes home). Leaving the instance is the finding.
+        let left = true;
+        try {
+          left = !isFrontPage(origin, res.url, new URL(res.url).pathname);
+        } catch {}
+        if (left) return { ...page, redirectedTo: res.url };
+      }
+      if (!shell || shellText === null) return { ...page, unchecked: true };
+      if (page.hash === shell.hash) return { ...page, servedAs: "/index.html" };
+      if (entry.servedAs && page.hash === entry.hash) {
+        return { ...page, servedAs: entry.servedAs };
+      }
+      const text = new TextDecoder().decode(res.bytes);
+      if (withoutCard(text) === withoutCard(shellText)) {
+        return { ...page, servedAs: "/index.html", cardOnly: true };
+      }
+      return page;
+    } catch (e) {
+      return { path, hash: null, error: String(e?.message ?? e) };
+    }
+  });
+
   return {
     tool: "awful-verify/1",
     origin,
@@ -466,6 +543,7 @@ export async function fingerprint(rawOrigin, opts = {}) {
     skippedForeignUrls: skipped,
     files,
     entry,
+    pages,
     // Never silently. A capped run has seen less than it looks like it has.
     truncated,
     totalBytes: files.reduce((n, f) => n + (f.bytes ?? 0), 0),
@@ -512,6 +590,17 @@ export async function publishedRecord(commit, { fetchImpl = fetch, base = BUILDS
  * SUPPOSED not to match. Comparing digests without checking this would
  * report tampering where there is only configuration.
  */
+/**
+ * Front doors that answered with something no file of the build accounts
+ * for: "/" and the shell's other addresses. Unreadable or unchecked ones are
+ * not judged here.
+ */
+export function strayPages(result) {
+  return [result.entry, ...(result.pages ?? [])].filter(
+    (p) => p?.hash && !p.servedAs && !p.unchecked
+  );
+}
+
 export function samePluginSet(a = [], b = []) {
   const key = (list) =>
     (list ?? [])
@@ -537,16 +626,17 @@ export function checkAgainstRecord(result, record) {
   // something no build produced. It has to be one of the files the digest
   // covers. Unreadable is not judged here: the files that are in the digest
   // decide, and the caller reports what could not be read.
-  const strayEntry =
-    result.entry?.hash && !result.entry.servedAs && !result.entry.unchecked
-      ? result.entry
-      : null;
+  const stray = strayPages(result).map((p) => ({
+    path: p.path,
+    published: null,
+    served: p.hash,
+  }));
   if (record.digest === result.digest) {
-    if (!strayEntry) return { status: "verified", record };
+    if (!stray.length) return { status: "verified", record };
     return {
       status: "mismatch",
       record,
-      differing: [{ path: "/", published: null, served: strayEntry.hash }],
+      differing: stray,
       configurationDiffers: false,
       frontPage: true,
     };
@@ -574,9 +664,7 @@ export function checkAgainstRecord(result, record) {
     if (want === undefined) differing.push({ path: f.path, published: null, served: f.hash });
     else if (want !== f.hash) differing.push({ path: f.path, published: want, served: f.hash });
   }
-  if (strayEntry) {
-    differing.push({ path: "/", published: null, served: strayEntry.hash });
-  }
+  differing.push(...stray);
   const servedPaths = new Set(result.files.map((f) => f.path));
   for (const path of Object.keys(published)) {
     if (!servedPaths.has(path)) {
@@ -623,7 +711,9 @@ export function compare(a, b) {
   const map = (r) =>
     new Map([
       ...r.files.map((f) => [f.path, f.hash]),
-      ...(r.entry?.hash ? [["/", r.entry.hash]] : []),
+      ...[r.entry, ...(r.pages ?? [])]
+        .filter((p) => p?.hash)
+        .map((p) => [p.path, p.hash]),
     ]);
   const [ma, mb] = [map(a), map(b)];
   const paths = [...new Set([...ma.keys(), ...mb.keys()])].sort();

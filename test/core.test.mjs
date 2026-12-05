@@ -2,6 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   LANDING_PAGES,
+  SHELL_PAGES,
+  strayPages,
+  withoutCard,
   extractAssetRefs,
   compare,
   extractPrecachePaths,
@@ -751,4 +754,73 @@ test("a front page that redirects elsewhere is not the build's, whatever bytes c
   assert.equal(r.entry.redirectedTo, "https://elsewhere.example/");
   const record = { digest: r.digest, files: {}, plugins: [] };
   assert.equal(checkAgainstRecord(r, record).status, "mismatch");
+});
+
+// --- the shell's other addresses ---------------------------------------------
+
+const HEAD = (title, url, desc) =>
+  `<!doctype html><head><title>${title}</title>` +
+  `<link rel="canonical" href="${url}" />` +
+  `<meta\n      name="description"\n      content="${desc}"\n    />` +
+  `<meta property="og:image" content="${url}/og.png" />` +
+  `<script type="application/ld+json">{"description":"${desc}"}</script>` +
+  `</head><div id="app"></div><script src="/assets/a.js"></script>`;
+const HOME = HEAD("Home", "https://awful.chat", "Chat");
+const INVITE = HEAD("You are invited", "https://x.example/r/", "Come in");
+
+function shellHost(over = {}) {
+  return host(
+    {
+      "/sw.js": '[{"url":"index.html"},{"url":"/assets/a.js"}]',
+      "/index.html": HOME,
+      "/assets/a.js": "app",
+      "/r/": INVITE,
+      ...over,
+    },
+    HOME
+  );
+}
+
+test("withoutCard forgets the card's words and nothing else", () => {
+  assert.equal(withoutCard(INVITE), withoutCard(HOME));
+  assert.notEqual(withoutCard(HOME + "<script>x</script>"), withoutCard(HOME));
+  // A value that tries to close its tag is not a card value.
+  const sneaky = HEAD('x</title><script src="//evil.example/a.js"></script><title>', "https://awful.chat", "Chat");
+  assert.notEqual(withoutCard(sneaky), withoutCard(HOME));
+  const quote = HEAD("Home", 'https://awful.chat" /><script src="//evil.example/a.js"></script><link href="', "Chat");
+  assert.notEqual(withoutCard(quote), withoutCard(HOME));
+  const refresh = HOME.replace("<title>", '<meta http-equiv="refresh" content="0;url=//evil.example"><title>');
+  assert.notEqual(withoutCard(refresh), withoutCard(HOME));
+});
+
+test("the shell's other addresses are the shell, with at most the card reworded", async () => {
+  const r = await fingerprint("https://x.example", { fetchImpl: shellHost() });
+  assert.deepEqual(r.pages.map((p) => p.path), SHELL_PAGES);
+  assert.ok(r.pages.every((p) => p.servedAs === "/index.html"));
+  assert.deepEqual(r.pages.filter((p) => p.cardOnly).map((p) => p.path), ["/r/"]);
+  assert.deepEqual(strayPages(r), []);
+  assert.ok(!r.files.some((f) => SHELL_PAGES.includes(f.path)));
+});
+
+test("an invite page with a script of its own is a mismatch, digest matching or not", async () => {
+  const honest = await fingerprint("https://x.example", { fetchImpl: shellHost() });
+  const bad = await fingerprint("https://x.example", {
+    fetchImpl: shellHost({ "/r/": INVITE.replace("</head>", '<script src="/assets/steal.js"></script></head>') }),
+  });
+  assert.equal(bad.digest, honest.digest);
+  assert.deepEqual(strayPages(bad).map((p) => p.path), ["/r/"]);
+  const record = { digest: honest.digest, files: {}, plugins: [] };
+  assert.equal(checkAgainstRecord(honest, record).status, "verified");
+  const verdict = checkAgainstRecord(bad, record);
+  assert.equal(verdict.status, "mismatch");
+  assert.deepEqual(verdict.differing.map((d) => d.path), ["/r/"]);
+  assert.deepEqual(compare(honest, bad).differing.map((d) => d.path), ["/r/"]);
+});
+
+test("a switched-off page that serves the landing page is fine", async () => {
+  const served = build();
+  served["/qs"] = served["/"];
+  const r = await fingerprint("https://x.example", { fetchImpl: host(served, SHELL) });
+  assert.equal(r.pages.find((p) => p.path === "/qs").servedAs, "/prerender/landing-qs-qc.html");
+  assert.deepEqual(strayPages(r), []);
 });

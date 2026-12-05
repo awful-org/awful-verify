@@ -11,6 +11,7 @@ import {
   compare,
   fingerprint,
   publishedRecord,
+  strayPages,
 } from "./core.mjs";
 import { rebuild, toolchainMissing, UPSTREAM } from "./rebuild.mjs";
 
@@ -270,6 +271,33 @@ function report(result) {
       `  ${yellow("front page".padEnd(10))} / could not be read ${dim(entry.error ?? "")}`
     );
   }
+  // The shell's other addresses: one line when all is well, one per problem.
+  const doors = result.pages ?? [];
+  const strayDoors = doors.filter((d) => d.hash && !d.servedAs && !d.unchecked);
+  const goodDoors = doors.filter((d) => d.servedAs);
+  if (goodDoors.length && !strayDoors.length) {
+    const reworded = goodDoors.filter((d) => d.cardOnly).map((d) => d.path);
+    console.log(
+      `  ${"".padEnd(10)} ${dim(
+        `${goodDoors.map((d) => d.path).join(" ")} are the same page` +
+          (reworded.length ? ` (link card reworded on ${reworded.join(" ")})` : "")
+      )}`
+    );
+  }
+  for (const d of strayDoors) {
+    console.log(
+      `  ${red("page".padEnd(10))} ${red(
+        d.redirectedTo
+          ? `${d.path} redirects to ${d.redirectedTo}`
+          : `${d.path} is not the app's page`
+      )} ${dim(`(sha256 ${d.hash.slice(0, 16)}...)`)}`
+    );
+  }
+  for (const d of doors.filter((d) => !d.hash)) {
+    console.log(
+      `  ${yellow("page".padEnd(10))} ${d.path} could not be read ${dim(d.error ?? "")}`
+    );
+  }
   if (result.truncated) {
     console.log(
       `  ${"".padEnd(10)} ${yellow("!")} stopped early (${
@@ -477,7 +505,7 @@ async function main(argv) {
       // The rebuild compares the listed files. "/" is not one of them, and a
       // front page that is none of the built documents is a finding whatever
       // the rest matched.
-      (result.entry?.hash && !result.entry.servedAs && !result.entry.unchecked) ||
+      strayPages(result).length ||
       // Only a comparison that COULD have matched counts against the
       // instance. The rebuild is the stronger check and it has just run.
       published.status === "mismatch";
@@ -621,7 +649,9 @@ async function cannotRebuild(result, argv) {
 }
 
 main(process.argv.slice(2))
-  .then((code) => process.exit(code))
+  // Exit once stdout has drained. A pipe is written asynchronously, and
+  // exiting at once cut --json off at 64 KB for anything reading it.
+  .then((code) => process.stdout.write("", () => process.exit(code)))
   .catch((err) => {
     console.error(`\n  ${red("error")}  ${err?.message ?? err}\n`);
     process.exit(2);
